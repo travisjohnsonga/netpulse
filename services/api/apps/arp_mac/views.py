@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import re
 import threading
+from collections import Counter
 from math import ceil
 
 from django.db.models import Q
@@ -166,13 +167,36 @@ HOSTS_SCAN_CAP = 100_000
 
 # Uplink/trunk ports by name: aggregates — AOS-CX lagN, Junos aeN, Cisco
 # Port-channelN/PoN, ArubaOS-S TrkN (optionally with a .unit suffix) — and the
-# Junos EVPN-VXLAN tunnel "vtep[.unit]" (MACs learned behind another switch).
+# Junos EVPN-VXLAN tunnel "vtep[.unit]" / ESI "esi[.unit]" (MACs learned
+# behind another switch).
 _UPLINK_PORT_RE = re.compile(
-    r"^(?:(?:lag|ae|port-channel|po|trk)\d+(?:\.\d+)?|vtep(?:\.\d+)?)$", re.IGNORECASE)
+    r"^(?:(?:lag|ae|port-channel|po|trk)\d+(?:\.\d+)?|(?:vtep|esi)(?:\.\d+)?)$", re.IGNORECASE)
 
 
 def is_uplink_port(port: str) -> bool:
     return bool(_UPLINK_PORT_RE.match((port or "").strip()))
+
+
+def _lldp_uplink_ports() -> set[tuple[int, str]]:
+    """(device_id, local_interface) pairs whose LLDP neighbour is another switch
+    or router — physical uplinks the name pattern can't see (e.g. a plain 1/1/25
+    or xe-0/2/0 to the core). A neighbour counts when it advertises bridge/router
+    capability or matches a spane device, EXCEPT access points and phones: the
+    clients behind those really are located on that switchport."""
+    from apps.devices.models import LLDPNeighbor
+    ports = set()
+    for n in (LLDPNeighbor.objects.select_related("matched_device__role")
+              .only("seen_by_id", "local_interface", "capabilities",
+                    "matched_device__platform", "matched_device__role__slug")):
+        caps = {c.lower() for c in (n.capabilities or [])}
+        md = n.matched_device
+        if caps & {"wlan-ap", "telephone"} or (md and (
+                (md.platform or "").endswith("_ap")
+                or (md.role and md.role.slug == "wireless-ap"))):
+            continue
+        if md or caps & {"bridge", "router"}:
+            ports.add((n.seen_by_id, n.local_interface))
+    return ports
 
 
 _HOST_SORTS = {"mac", "vendor", "ip", "device", "port", "vlan", "type", "last_seen"}
@@ -233,6 +257,12 @@ class NetworkHostsView(APIView):
         vendors = _vendor_map([e.mac_address for e in arp_rows]
                               + [e.mac_address for e in mac_rows])
 
+        lldp_uplinks = _lldp_uplink_ports()
+        # MACs learned per port: a host's real edge port carries few MACs, while
+        # an uplink carries everything behind it — the tie-break when a physical
+        # uplink isn't recognisable by name or LLDP.
+        port_macs = Counter((e.device_id, e.interface) for e in mac_rows)
+
         # Aggregate per MAC. Location prefers a MAC-table sighting (switchport);
         # falls back to the ARP device when a MAC only ever appears in ARP.
         hosts: dict[str, dict] = {}
@@ -262,13 +292,18 @@ class NetworkHostsView(APIView):
             h = hosts.setdefault(e.mac_address, _blank_host(e.mac_address, vendors))
             # A MAC-table sighting is the authoritative location. Every switch
             # also sees the MAC on its uplink, so an access-port sighting beats
-            # an uplink one; within the same kind, most recent wins.
-            uplink = is_uplink_port(e.interface)
+            # an uplink one; within the same kind, the port with the fewest MACs
+            # wins (the edge, not a trunk), then the most recent.
+            uplink = (is_uplink_port(e.interface)
+                      or (e.device_id, e.interface) in lldp_uplinks)
             rank = 1 if uplink else 2
-            if rank > h["_mac_rank"] or (
-                    rank == h["_mac_rank"] and e.collected_at and e.collected_at > h["_mac_loc_ts"]):
+            fanout = port_macs[(e.device_id, e.interface)]
+            if rank > h["_mac_rank"] or rank == h["_mac_rank"] and (
+                    fanout < h["_mac_fanout"] or fanout == h["_mac_fanout"]
+                    and e.collected_at and e.collected_at > h["_mac_loc_ts"]):
                 h["_has_mac_loc"] = True
                 h["_mac_rank"] = rank
+                h["_mac_fanout"] = fanout
                 h["_uplink"] = uplink
                 h["_mac_loc_ts"] = e.collected_at or h["_mac_loc_ts"]
                 h["device_id"], h["device"] = e.device_id, e.device.hostname
@@ -451,7 +486,7 @@ def _blank_host(mac: str, vendors: dict) -> dict:
         "device_id": None, "device": "", "port": "", "vlan": None,
         "entry_type": "", "last_seen": None,
         "_last_seen_ts": floor, "_arp_loc_ts": floor, "_mac_loc_ts": floor,
-        "_has_mac_loc": False, "_mac_rank": 0, "_uplink": False,
+        "_has_mac_loc": False, "_mac_rank": 0, "_mac_fanout": 0, "_uplink": False,
     }
 
 
