@@ -4,7 +4,7 @@ import EmptyState from '../components/EmptyState'
 import DeviceAddModal from '../components/DeviceAddModal'
 import ColumnPicker from '../components/ColumnPicker'
 import Modal from '../components/Modal'
-import { fetchDevices, bulkDeleteDevices, fetchCredentials, fetchDeviceRoles, fetchPingSummary,
+import { fetchDevices, bulkDeleteDevices, saveMaintenanceWindow, fetchCredentials, fetchDeviceRoles, fetchPingSummary,
   fetchDeviceMetricsSummary, fetchDeviceStatusSummary, fetchDevicePlatforms,
   type Device, type DeviceRole, type PingSummary, type DeviceMetricsSummary,
   type DeviceStatusSummary, type PlatformOption } from '../api/client'
@@ -22,7 +22,15 @@ import { STRIPED_ROW } from '../lib/tableStyles'
 import StatCard from '../components/StatCard'
 
 const STATUS_OPTIONS = ['All', 'active', 'inactive', 'pending', 'unreachable']
-const PAGE_SIZE = 20
+const PAGE_SIZE_OPTIONS = [25, 50, 100, 250, 500]
+const PAGE_SIZE_KEY = 'devices.pageSize'
+
+function loadPageSize(): number {
+  try {
+    const n = Number(localStorage.getItem(PAGE_SIZE_KEY))
+    return PAGE_SIZE_OPTIONS.includes(n) ? n : PAGE_SIZE_OPTIONS[0]
+  } catch { return PAGE_SIZE_OPTIONS[0] }
+}
 
 export default function Devices() {
   const navigate = useNavigate()
@@ -56,6 +64,12 @@ export default function Devices() {
   // Sort: column sortKey with optional leading '-' for descending (DRF ordering).
   const [ordering, setOrdering] = useState('hostname')
   const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<number>(loadPageSize)
+  const changePageSize = (n: number) => {
+    setPageSize(n)
+    setPage(1)
+    try { localStorage.setItem(PAGE_SIZE_KEY, String(n)) } catch { /* per-viewer nicety only */ }
+  }
   const [total, setTotal] = useState(0)
   const [showAddModal, setShowAddModal] = useState(false)
   const [showDiscoveryModal, setShowDiscoveryModal] = useState(false)
@@ -81,6 +95,13 @@ export default function Devices() {
   const canEdit = useHasCapability('device:edit')
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [bulkDeleting, setBulkDeleting] = useState(false)
+  // Bulk maintenance — creates one device-scoped maintenance window (alert:manage).
+  const canManageAlerts = useHasCapability('alert:manage')
+  const [maintOpen, setMaintOpen] = useState(false)
+  const [maintSaving, setMaintSaving] = useState(false)
+  const [maintHours, setMaintHours] = useState('4')
+  const [maintCustomEnd, setMaintCustomEnd] = useState('')
+  const [maintReason, setMaintReason] = useState('')
 
   useEffect(() => {
     fetchCredentials()
@@ -112,13 +133,15 @@ export default function Devices() {
 
   // Summary-card counts (DB totals over the network-device set, site-scoped) —
   // the list is paginated so these can't be derived from the current page.
+  // summaryTick bumps after a bulk maintenance start so the Maintenance card updates.
+  const [summaryTick, setSummaryTick] = useState(0)
   useEffect(() => {
     let active = true
     fetchDeviceStatusSummary(selectedSite || undefined)
       .then((s) => { if (active) setStatusSummary(s) })
       .catch(() => { if (active) setStatusSummary(null) })
     return () => { active = false }
-  }, [selectedSite, total])
+  }, [selectedSite, total, summaryTick])
 
   // Live reachability updates: patch the matching row when the monitor pushes.
   const { lastMessage } = useWebSocket('/ws/devices/')
@@ -160,7 +183,7 @@ export default function Devices() {
 
   const load = useCallback(() => {
     setLoading(true)
-    const params: Record<string, string> = { page: String(page), page_size: String(PAGE_SIZE) }
+    const params: Record<string, string> = { page: String(page), page_size: String(pageSize) }
     if (search) params.search = search
     if (statusFilter !== 'All') params.status = statusFilter
     if (platformFilter !== 'All') params.platform = platformFilter
@@ -180,7 +203,7 @@ export default function Devices() {
         setError('Failed to load devices. Check that the API is running.')
         setLoading(false)
       })
-  }, [page, search, statusFilter, platformFilter, selectedSite, roleFilter, complianceFilter, ordering])
+  }, [page, pageSize, search, statusFilter, platformFilter, selectedSite, roleFilter, complianceFilter, ordering])
 
   useEffect(() => { load() }, [load])
 
@@ -204,7 +227,45 @@ export default function Devices() {
     }
   }
 
-  const totalPages = Math.ceil(total / PAGE_SIZE)
+  const maintEnd = (): Date | null => {
+    if (maintHours === 'custom') {
+      const d = maintCustomEnd ? new Date(maintCustomEnd) : null
+      return d && !isNaN(d.getTime()) && d.getTime() > Date.now() ? d : null
+    }
+    return new Date(Date.now() + Number(maintHours) * 3600_000)
+  }
+
+  const startMaintenance = async () => {
+    const end = maintEnd()
+    const ids = Array.from(selected)
+    // A window with no devices (and no sites) suppresses EVERY alert — never send one.
+    if (!end || ids.length === 0) return
+    setMaintSaving(true)
+    try {
+      await saveMaintenanceWindow({
+        name: `Maintenance — ${ids.length} device${ids.length !== 1 ? 's' : ''}`,
+        description: maintReason.trim(),
+        start_time: new Date().toISOString(),
+        end_time: end.toISOString(),
+        recurrence: 'none',
+        is_active: true,
+        devices: ids,
+      })
+      setToast(`Maintenance started for ${ids.length} device${ids.length !== 1 ? 's' : ''} until ${end.toLocaleString()}`)
+      setSelected(new Set())
+      setMaintOpen(false)
+      setSummaryTick((t) => t + 1)
+      load()
+      setMaintReason('')
+    } catch {
+      setToast('Failed to start maintenance')
+    } finally {
+      setMaintSaving(false)
+      setTimeout(() => setToast(null), 5000)
+    }
+  }
+
+  const totalPages = Math.ceil(total / pageSize)
 
   return (
     <div className="space-y-4">
@@ -270,10 +331,13 @@ export default function Devices() {
       {/* Count-based summary (matches the Servers cards) — how many are down is
           the actionable number; a fleet CPU/mem average hides hosts in trouble. */}
       {statusSummary && (
-        <div className="grid grid-cols-3 gap-3">
+        <div className={`grid gap-3 ${statusSummary.maintenance ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'}`}>
           <StatCard title="Total Devices" value={statusSummary.total} color="blue" />
           <StatCard title="Up" value={statusSummary.up} color="green" />
           <StatCard title="Down" value={statusSummary.down} color="red" />
+          {statusSummary.maintenance > 0 && (
+            <StatCard title="Maintenance" value={statusSummary.maintenance} color="yellow" />
+          )}
         </div>
       )}
 
@@ -366,6 +430,15 @@ export default function Devices() {
                   >
                     {starting || isRunning ? 'Running…' : '▶ Run Compliance'}
                   </button>
+                  {canManageAlerts && (
+                    <button
+                      onClick={() => setMaintOpen(true)}
+                      disabled={maintSaving}
+                      className="px-3 py-1.5 rounded-md bg-yellow-500 hover:bg-yellow-600 text-white disabled:opacity-50 font-medium"
+                    >
+                      🔧 Maintenance
+                    </button>
+                  )}
                   {canEdit && (
                     <button
                       onClick={() => setConfirmingDelete(true)}
@@ -412,6 +485,7 @@ export default function Devices() {
                       const sortable = !!col.sortKey
                       const active = col.sortKey === ordering || `-${col.sortKey}` === ordering
                       const arrow = !active ? '' : ordering.startsWith('-') ? ' ↓' : ' ↑'
+                      // Faint ↕ marks a sortable-but-inactive header as clickable.
                       const sticky = i === 0 ? 'sticky left-12 z-20 bg-gray-50 dark:bg-gray-900' : ''
                       return (
                         <th
@@ -419,7 +493,10 @@ export default function Devices() {
                           onClick={sortable ? () => toggleSort(col.sortKey as string) : undefined}
                           className={`px-5 py-3 font-medium whitespace-nowrap ${sticky} ${sortable ? 'cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200' : ''} ${active ? 'text-gray-700 dark:text-gray-200' : ''}`}
                         >
-                          {col.label}<span className="text-blue-500">{arrow}</span>
+                          {col.label}
+                          {active
+                            ? <span className="text-blue-500">{arrow}</span>
+                            : sortable && <span className="text-gray-300 dark:text-gray-600"> ↕</span>}
                         </th>
                       )
                     })}
@@ -470,11 +547,23 @@ export default function Devices() {
             </div>
 
             {/* Pagination */}
-            {totalPages > 1 && (
+            {total > PAGE_SIZE_OPTIONS[0] && (
               <div className="flex items-center justify-between px-5 py-3 border-t border-gray-200 dark:border-gray-700 text-sm">
-                <span className="text-gray-500 dark:text-gray-300">
-                  Page {page} of {totalPages}
-                </span>
+                <div className="flex items-center gap-3 text-gray-500 dark:text-gray-300">
+                  <span>Page {page} of {Math.max(totalPages, 1)}</span>
+                  <label className="flex items-center gap-1.5">
+                    Show
+                    <select
+                      aria-label="Devices per page"
+                      value={pageSize}
+                      onChange={(e) => changePageSize(Number(e.target.value))}
+                      className="border border-gray-300 dark:border-gray-600 rounded-md px-2 py-1 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200"
+                    >
+                      {PAGE_SIZE_OPTIONS.map((n) => <option key={n} value={n}>{n}</option>)}
+                    </select>
+                    per page
+                  </label>
+                </div>
                 <div className="flex gap-2">
                   <button
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
@@ -522,6 +611,52 @@ export default function Devices() {
             The selected devices and their monitored interfaces, configs and telemetry settings will be
             permanently removed. This cannot be undone.
           </p>
+        </Modal>
+      )}
+
+      {maintOpen && (
+        <Modal title={`Start maintenance for ${selected.size} device${selected.size !== 1 ? 's' : ''}`}
+          onClose={() => { if (!maintSaving) setMaintOpen(false) }}
+          footer={
+            <>
+              <button onClick={() => setMaintOpen(false)} disabled={maintSaving}
+                className="flex-1 py-2.5 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg text-sm font-medium hover:bg-gray-50 dark:hover:bg-gray-700/50 disabled:opacity-50">Cancel</button>
+              <button onClick={startMaintenance} disabled={maintSaving || !maintEnd()}
+                className="flex-1 py-2.5 bg-yellow-500 hover:bg-yellow-600 text-white rounded-lg text-sm font-medium disabled:opacity-50">
+                {maintSaving ? 'Starting…' : 'Start maintenance'}
+              </button>
+            </>
+          }>
+          <div className="space-y-3 text-sm">
+            <p className="text-gray-700 dark:text-gray-300">
+              Alerts for the selected devices are suppressed from now until the end time. Device status
+              is still tracked. End it early from Settings → Alerting → Routing & Notifications.
+            </p>
+            <div>
+              <label className="block font-medium text-gray-700 dark:text-gray-300 mb-1">Duration</label>
+              <select className={SELECT} value={maintHours} onChange={(e) => setMaintHours(e.target.value)}>
+                <option value="1">1 hour</option>
+                <option value="4">4 hours</option>
+                <option value="8">8 hours</option>
+                <option value="24">24 hours</option>
+                <option value="72">3 days</option>
+                <option value="168">7 days</option>
+                <option value="custom">Until…</option>
+              </select>
+            </div>
+            {maintHours === 'custom' && (
+              <div>
+                <label className="block font-medium text-gray-700 dark:text-gray-300 mb-1">End</label>
+                <input className={INPUT} type="datetime-local" value={maintCustomEnd}
+                  onChange={(e) => setMaintCustomEnd(e.target.value)} />
+              </div>
+            )}
+            <div>
+              <label className="block font-medium text-gray-700 dark:text-gray-300 mb-1">Reason (optional)</label>
+              <input className={INPUT} value={maintReason} onChange={(e) => setMaintReason(e.target.value)}
+                placeholder="e.g. gateway moved to new firewall" />
+            </div>
+          </div>
         </Modal>
       )}
 
