@@ -573,6 +573,47 @@ class TestUplinks:
         assert r.data["count"] == 3 and "00:00:5e:00:53:04" not in macs
         assert "aa:bb:cc:dd:ee:ff" in macs        # ARP-only host is not an uplink
 
+    @pytest.mark.parametrize("port", ["esi.1826", "esi"])
+    def test_junos_esi_is_uplink(self, port):
+        from apps.arp_mac.views import is_uplink_port
+        assert is_uplink_port(port) is True
+
+    def test_lldp_switch_neighbour_marks_physical_uplink(self, auth_client, switch, core):
+        """A plain-named port facing another switch (LLDP) is an uplink, so the
+        host's access port wins even though the uplink sighting is newer."""
+        from apps.arp_mac.models import MACEntry
+        from apps.devices.models import LLDPNeighbor
+        LLDPNeighbor.objects.create(seen_by=core, local_interface="xe-0/2/0",
+                                    system_name="sw2", capabilities=["bridge", "router"])
+        MACEntry.objects.create(device=switch, mac_address="00:00:0c:00:00:07",
+                                vlan=30, interface="1/1/7")
+        MACEntry.objects.create(device=core, mac_address="00:00:0c:00:00:07",
+                                vlan=30, interface="xe-0/2/0")
+        h = auth_client.get("/api/network/hosts/").data["results"][0]
+        assert (h["device"], h["port"], h["uplink"]) == ("sw2", "1/1/7", False)
+
+    def test_lldp_ap_neighbour_is_not_uplink(self, auth_client, switch):
+        from apps.arp_mac.models import MACEntry
+        from apps.devices.models import LLDPNeighbor
+        LLDPNeighbor.objects.create(seen_by=switch, local_interface="1/1/9",
+                                    system_name="ap-01", capabilities=["bridge", "wlan-ap"])
+        MACEntry.objects.create(device=switch, mac_address="00:00:0c:00:00:08",
+                                vlan=30, interface="1/1/9")
+        h = auth_client.get("/api/network/hosts/").data["results"][0]
+        assert (h["port"], h["uplink"]) == ("1/1/9", False)
+
+    def test_fewest_macs_port_wins_when_uplink_unrecognised(self, auth_client, switch, core):
+        """No name/LLDP hint: the trunk carrying many MACs loses to the edge port."""
+        from apps.arp_mac.models import MACEntry
+        MACEntry.objects.create(device=switch, mac_address="00:00:0c:00:00:10",
+                                vlan=30, interface="1/1/4")
+        for i in range(10, 15):
+            MACEntry.objects.create(device=core, mac_address=f"00:00:0c:00:00:{i}",
+                                    vlan=30, interface="1/1/25")   # newer, busy trunk
+        rows = auth_client.get("/api/network/hosts/").data["results"]
+        h = next(h for h in rows if h["mac"] == "00:00:0c:00:00:10")
+        assert (h["device"], h["port"]) == ("sw2", "1/1/4")
+
 
 class TestHostsCsv:
     def _csv(self, resp):
